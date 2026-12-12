@@ -134,9 +134,30 @@ def build_ffmpeg_options(http_headers: Optional[Dict[str, str]] = None) -> dict:
 
 
 def _extract_sync(query: str) -> Track:
-    info = ytdl.extract_info(query, download=False)
+    last_err: Optional[Exception] = None
+    client_fallbacks = [
+        None,
+        ["tv_simply", "mweb", "web"],
+        ["ios", "android_vr", "web"],
+    ]
+
+    info = None
+    for clients in client_fallbacks:
+        try:
+            if clients is None:
+                info = ytdl.extract_info(query, download=False)
+            else:
+                opts = dict(YTDL_OPTIONS)
+                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+                info = yt_dlp.YoutubeDL(opts).extract_info(query, download=False)
+            if info:
+                break
+        except Exception as exc:
+            last_err = exc
+            print(f"[YTDLP fallback {clients}] failed: {exc}", file=sys.stderr)
+
     if not info:
-        raise ValueError("Не удалось получить информацию по запросу.")
+        raise ValueError(last_err or "Не удалось получить информацию по запросу.")
 
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
