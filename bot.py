@@ -17,6 +17,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(line_buffering=True)
 
+discord.utils.setup_logging(level=logging.INFO)
 logging.getLogger("discord.voice_client").setLevel(logging.INFO)
 logging.getLogger("discord.voice_state").setLevel(logging.INFO)
 
@@ -79,6 +80,7 @@ YTDL_OPTIONS: dict = {
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
     "extract_flat": False,
+    "socket_timeout": 15,
     "remote_components": ["ejs:github"],
 }
 if NODE_PATH:
@@ -304,8 +306,15 @@ async def on_ready() -> None:
     print("Готов к работе! Команды: !play, !skip, !stop, !queue")
 
 
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    print(f"[Command error] {ctx.command}: {error}", file=sys.stderr)
+    await ctx.send(f"Ошибка команды: `{error}`")
+
+
 @bot.command(name="play", aliases=["p"])
 async def play(ctx: commands.Context, *, query: str = "") -> None:
+    print(f"[CMD !play] user={ctx.author} query={query!r}")
     if not query.strip():
         await ctx.send("Укажите ссылку на YouTube или поисковый запрос: `!play <ссылка или запрос>`")
         return
@@ -317,15 +326,26 @@ async def play(ctx: commands.Context, *, query: str = "") -> None:
     user_channel = ctx.author.voice.channel
     voice_client = ctx.voice_client
 
-    if voice_client is None:
-        voice_client = await user_channel.connect()
-    elif voice_client.channel != user_channel:
-        await voice_client.move_to(user_channel)
+    try:
+        if voice_client is None:
+            print(f"[VOICE] Connecting to {user_channel.name}...")
+            voice_client = await user_channel.connect(timeout=20.0)
+            print("[VOICE] Connected!")
+        elif voice_client.channel != user_channel:
+            print(f"[VOICE] Moving to {user_channel.name}...")
+            await voice_client.move_to(user_channel)
+            print("[VOICE] Moved!")
+    except Exception as exc:
+        print(f"[VOICE error] {type(exc).__name__}: {exc}", file=sys.stderr)
+        await ctx.send(f"Не удалось подключиться к голосовому каналу: `{exc}`")
+        return
 
     async with ctx.typing():
         try:
+            print(f"[YTDLP] Extracting: {query.strip()}")
             track = await extract_track(query.strip())
             track.requester = ctx.author.display_name
+            print(f"[YTDLP] Extracted: {track.title}")
         except Exception as exc:
             print(f"[Extract error] {exc}", file=sys.stderr)
             await ctx.send(f"Ошибка при загрузке трека: `{exc}`")
