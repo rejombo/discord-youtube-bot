@@ -292,7 +292,6 @@ async def start_health_server_if_needed() -> None:
 
 @bot.event
 async def on_ready() -> None:
-    await start_health_server_if_needed()
     print(f"Бот запущен как {bot.user} (ID: {bot.user.id})")
     print(f"FFmpeg: {find_ffmpeg_executable()}")
     print(f"Node.js runtime: {NODE_PATH or 'не найден'}")
@@ -439,10 +438,32 @@ async def queue_cmd(ctx: commands.Context) -> None:
     await ctx.send("\n".join(lines))
 
 
-if __name__ == "__main__":
+async def main() -> None:
     if not DISCORD_TOKEN:
         raise SystemExit(
             "Ошибка: переменная DISCORD_TOKEN не задана в файле .env. "
             "Откройте .env и вставьте токен вашего бота."
         )
-    bot.run(DISCORD_TOKEN)
+
+    await start_health_server_if_needed()
+
+    delay = 60
+    while True:
+        try:
+            async with bot:
+                await bot.start(DISCORD_TOKEN)
+            break
+        except discord.HTTPException as exc:
+            if exc.status == 429:
+                print(
+                    f"[Discord 429 Rate Limit] Повторная попытка входа через {delay} сек...",
+                    file=sys.stderr,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300)
+            else:
+                raise
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
