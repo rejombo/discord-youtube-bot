@@ -94,10 +94,9 @@ COOKIES_PATH = resolve_cookies_path()
 YTDL_OPTIONS: dict = {
     "format": "bestaudio/best",
     "noplaylist": True,
-    "quiet": True,
-    "no_warnings": True,
+    "quiet": False,
+    "no_warnings": False,
     "default_search": "ytsearch",
-    "source_address": "0.0.0.0",
     "extract_flat": False,
     "socket_timeout": 15,
     "remote_components": ["ejs:github"],
