@@ -142,11 +142,7 @@ def start_warp_process(psiphon_country: Optional[str] = None) -> None:
         _warp_psiphon_active = False
 
     print(f"[WARP] Starting: {' '.join(args)}")
-    _warp_proc = subprocess.Popen(
-        args,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-    )
+    _warp_proc = subprocess.Popen(args)
 
 
 def wait_for_warp(max_wait: float = 12.0) -> bool:
@@ -367,7 +363,11 @@ def _extract_sync(query: str) -> Track:
         used_proxy = YTDLP_PROXY
     elif ENABLE_WARP and WARP_BIN:
         if not is_warp_ready():
-            wait_for_warp(12.0)
+            wait_for_warp(10.0)
+        if not is_warp_ready() and not _warp_psiphon_active:
+            print("[WARP] Plain WARP not ready, switching to Psiphon mode (--cfon --country DE)...", file=sys.stderr)
+            start_warp_process(psiphon_country="DE")
+            wait_for_warp(15.0)
         if is_warp_ready():
             warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
             info, last_err = _extract_with_proxy(query, warp_socks)
