@@ -3,3 +3,4 @@ PyNaCl
 yt-dlp>=2026.12.12
 python-dotenv
 aiohttp
+PySocks

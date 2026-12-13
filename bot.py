@@ -2,7 +2,10 @@ import asyncio
 import logging
 import os
 import shutil
+import socket
+import subprocess
 import sys
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Dict, Optional
@@ -91,6 +94,174 @@ def resolve_cookies_path() -> Optional[str]:
 
 COOKIES_PATH = resolve_cookies_path()
 
+WARP_BIN = shutil.which("warp-plus") or (
+    "/usr/local/bin/warp-plus" if os.path.exists("/usr/local/bin/warp-plus") else None
+)
+WARP_SOCKS_PORT = 8086
+WARP_HTTP_PORT = 8087
+YTDLP_PROXY = os.getenv("YTDLP_PROXY", "").strip()
+ENABLE_WARP = (
+    os.getenv("ENABLE_WARP", "").strip().lower() in ("1", "true", "yes")
+    or bool(os.getenv("PORT", "").strip())
+)
+_warp_proc: Optional[subprocess.Popen] = None
+_warp_psiphon_active = False
+
+
+def is_warp_ready(timeout: float = 0.3) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", WARP_SOCKS_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def start_warp_process(psiphon_country: Optional[str] = None) -> None:
+    global _warp_proc, _warp_psiphon_active
+    if not WARP_BIN:
+        return
+    if _warp_proc is not None and _warp_proc.poll() is None:
+        _warp_proc.terminate()
+        try:
+            _warp_proc.wait(timeout=5)
+        except Exception:
+            _warp_proc.kill()
+
+    args = [
+        WARP_BIN,
+        "-4",
+        "-b",
+        f"127.0.0.1:{WARP_SOCKS_PORT}",
+        "--cache-dir",
+        "/tmp/warp-cache",
+    ]
+    if psiphon_country:
+        args.extend(["--cfon", "--country", psiphon_country])
+        _warp_psiphon_active = True
+    else:
+        _warp_psiphon_active = False
+
+    print(f"[WARP] Starting: {' '.join(args)}")
+    _warp_proc = subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def wait_for_warp(max_wait: float = 12.0) -> bool:
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        if is_warp_ready():
+            return True
+        time.sleep(0.5)
+    return is_warp_ready()
+
+
+async def _socks5_connect(socks_host: str, socks_port: int, target_host: str, target_port: int):
+    reader, writer = await asyncio.open_connection(socks_host, socks_port)
+    try:
+        writer.write(b"\x05\x01\x00")
+        await writer.drain()
+        resp = await reader.readexactly(2)
+        if resp != b"\x05\x00":
+            raise ConnectionError(f"SOCKS5 auth failed: {resp!r}")
+
+        host_bytes = target_host.encode("utf-8")
+        req = (
+            b"\x05\x01\x00\x03"
+            + bytes([len(host_bytes)])
+            + host_bytes
+            + target_port.to_bytes(2, "big")
+        )
+        writer.write(req)
+        await writer.drain()
+
+        head = await reader.readexactly(4)
+        if head[1] != 0:
+            raise ConnectionError(f"SOCKS5 connect failed with code {head[1]}")
+        atyp = head[3]
+        if atyp == 1:
+            await reader.readexactly(6)
+        elif atyp == 3:
+            ln = (await reader.readexactly(1))[0]
+            await reader.readexactly(ln + 2)
+        elif atyp == 4:
+            await reader.readexactly(18)
+        return reader, writer
+    except Exception:
+        writer.close()
+        raise
+
+
+async def _handle_http_proxy(
+    client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+) -> None:
+    remote_writer = None
+    try:
+        raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10)
+        first_line = raw_head.split(b"\r\n", 1)[0].decode("latin1")
+        parts = first_line.split()
+        if len(parts) < 2 or parts[0].upper() != "CONNECT":
+            client_writer.write(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+            await client_writer.drain()
+            return
+        target = parts[1]
+        if ":" in target:
+            host, port_s = target.rsplit(":", 1)
+            port = int(port_s)
+        else:
+            host, port = target, 443
+
+        remote_reader, remote_writer = await asyncio.wait_for(
+            _socks5_connect("127.0.0.1", WARP_SOCKS_PORT, host, port),
+            timeout=15,
+        )
+        client_writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await client_writer.drain()
+
+        async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    data = await src.read(65536)
+                    if not data:
+                        break
+                    dst.write(data)
+                    await dst.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+
+        await asyncio.gather(
+            pipe(client_reader, remote_writer),
+            pipe(remote_reader, client_writer),
+        )
+    except Exception:
+        pass
+    finally:
+        try:
+            client_writer.close()
+        except Exception:
+            pass
+        if remote_writer is not None:
+            try:
+                remote_writer.close()
+            except Exception:
+                pass
+
+
+async def start_http_to_socks_proxy() -> None:
+    try:
+        server = await asyncio.start_server(_handle_http_proxy, "127.0.0.1", WARP_HTTP_PORT)
+        asyncio.create_task(server.serve_forever())
+        print(f"[WARP] HTTP->SOCKS5 bridge listening on 127.0.0.1:{WARP_HTTP_PORT}")
+    except Exception as exc:
+        print(f"[WARP bridge error] {exc}", file=sys.stderr)
+
 YTDL_OPTIONS: dict = {
     "format": "bestaudio/best",
     "noplaylist": True,
@@ -119,6 +290,7 @@ class Track:
     is_live: bool = False
     http_headers: Dict[str, str] = field(default_factory=dict)
     format_info: str = ""
+    http_proxy: Optional[str] = None
 
 
 def format_duration(seconds: Optional[int], is_live: bool = False) -> str:
@@ -134,12 +306,18 @@ def format_duration(seconds: Optional[int], is_live: bool = False) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def build_ffmpeg_options(http_headers: Optional[Dict[str, str]] = None) -> dict:
+def build_ffmpeg_options(
+    http_headers: Optional[Dict[str, str]] = None,
+    http_proxy: Optional[str] = None,
+) -> dict:
     before_parts = [
         "-reconnect 1",
         "-reconnect_streamed 1",
         "-reconnect_delay_max 5",
     ]
+    if http_proxy:
+        safe_proxy = http_proxy.replace('"', '\\"')
+        before_parts.append(f'-http_proxy "{safe_proxy}"')
     if http_headers:
         ua = http_headers.get("User-Agent")
         if ua:
@@ -151,7 +329,7 @@ def build_ffmpeg_options(http_headers: Optional[Dict[str, str]] = None) -> dict:
     }
 
 
-def _extract_sync(query: str) -> Track:
+def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[dict], Optional[Exception]]:
     last_err: Optional[Exception] = None
     client_fallbacks = [
         None,
@@ -159,21 +337,53 @@ def _extract_sync(query: str) -> Track:
         ["ios", "android_vr", "web"],
     ]
 
-    info = None
     for clients in client_fallbacks:
         try:
-            if clients is None:
+            opts = dict(YTDL_OPTIONS)
+            if proxy_url:
+                opts["proxy"] = proxy_url
+            if clients is None and not proxy_url:
                 info = ytdl.extract_info(query, download=False)
             else:
-                opts = dict(YTDL_OPTIONS)
-                opts.pop("cookiefile", None)
-                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+                if clients is not None:
+                    opts.pop("cookiefile", None)
+                    opts["extractor_args"] = {"youtube": {"player_client": clients}}
                 info = yt_dlp.YoutubeDL(opts).extract_info(query, download=False)
             if info:
-                break
+                return info, None
         except Exception as exc:
             last_err = exc
-            print(f"[YTDLP fallback {clients}] failed: {exc}", file=sys.stderr)
+            print(f"[YTDLP proxy={proxy_url or 'direct'} fallback {clients}] failed: {exc}", file=sys.stderr)
+    return None, last_err
+
+
+def _extract_sync(query: str) -> Track:
+    info: Optional[dict] = None
+    last_err: Optional[Exception] = None
+    used_proxy: Optional[str] = None
+
+    if YTDLP_PROXY:
+        info, last_err = _extract_with_proxy(query, YTDLP_PROXY)
+        used_proxy = YTDLP_PROXY
+    elif ENABLE_WARP and WARP_BIN:
+        if not is_warp_ready():
+            wait_for_warp(12.0)
+        if is_warp_ready():
+            warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
+            info, last_err = _extract_with_proxy(query, warp_socks)
+            if info:
+                used_proxy = warp_socks
+            elif not _warp_psiphon_active:
+                print("[WARP] Switching to Psiphon mode (--cfon --country DE)...", file=sys.stderr)
+                start_warp_process(psiphon_country="DE")
+                if wait_for_warp(15.0):
+                    info, last_err = _extract_with_proxy(query, warp_socks)
+                    if info:
+                        used_proxy = warp_socks
+        if not info:
+            info, last_err = _extract_with_proxy(query, None)
+    else:
+        info, last_err = _extract_with_proxy(query, None)
 
     if not info:
         raise ValueError(last_err or "Не удалось получить информацию по запросу.")
@@ -189,6 +399,12 @@ def _extract_sync(query: str) -> Track:
         raise ValueError("Не удалось получить прямую аудиоссылку.")
 
     fmt_info = f"ext={info.get('ext')} acodec={info.get('acodec')} proto={info.get('protocol')}"
+    ffmpeg_proxy: Optional[str] = None
+    if used_proxy:
+        if used_proxy.startswith("socks5://127.0.0.1:"):
+            ffmpeg_proxy = f"http://127.0.0.1:{WARP_HTTP_PORT}"
+        elif used_proxy.startswith(("http://", "https://")):
+            ffmpeg_proxy = used_proxy
 
     return Track(
         title=info.get("title") or "Без названия",
@@ -198,6 +414,7 @@ def _extract_sync(query: str) -> Track:
         is_live=bool(info.get("is_live")),
         http_headers=dict(info.get("http_headers") or {}),
         format_info=fmt_info,
+        http_proxy=ffmpeg_proxy,
     )
 
 
@@ -229,7 +446,7 @@ def find_ffmpeg_executable() -> str:
 
 
 def create_audio_source(track: Track) -> discord.AudioSource:
-    ffmpeg_opts = build_ffmpeg_options(track.http_headers)
+    ffmpeg_opts = build_ffmpeg_options(track.http_headers, track.http_proxy)
     raw_source = discord.FFmpegPCMAudio(
         track.stream_url,
         executable=find_ffmpeg_executable(),
@@ -263,6 +480,7 @@ async def play_next(ctx: commands.Context) -> None:
         track.is_live = fresh.is_live
         track.http_headers = fresh.http_headers
         track.format_info = fresh.format_info
+        track.http_proxy = fresh.http_proxy
     except Exception as exc:
         print(f"[Extract error] {exc}", file=sys.stderr)
         await ctx.send(f"Не удалось воспроизвести **{track.title}**: `{exc}`")
@@ -507,6 +725,10 @@ async def main() -> None:
         )
 
     await start_health_server_if_needed()
+
+    if ENABLE_WARP and WARP_BIN and not YTDLP_PROXY:
+        await start_http_to_socks_proxy()
+        start_warp_process()
 
     delay = 60
     while True:
