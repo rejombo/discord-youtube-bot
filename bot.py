@@ -326,6 +326,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 queues: Dict[int, Deque[Track]] = {}
 current_tracks: Dict[int, Optional[Track]] = {}
+idle_disconnect_tasks: Dict[int, asyncio.Task] = {}
 
 
 def get_queue(guild_id: int) -> Deque[Track]:
@@ -459,6 +460,53 @@ async def on_ready() -> None:
         except Exception as exc:
             print(f"[Nick update skipped on {guild.name}] {exc}")
     print("Готов к работе! Команды: !play, !skip, !stop, !queue")
+
+
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    guild = member.guild
+    voice_client = guild.voice_client
+    if not voice_client or not voice_client.is_connected() or not voice_client.channel:
+        return
+
+    channel = voice_client.channel
+    human_members = [m for m in channel.members if not m.bot]
+
+    existing_task = idle_disconnect_tasks.get(guild.id)
+    if human_members:
+        if existing_task and not existing_task.done():
+            existing_task.cancel()
+            idle_disconnect_tasks.pop(guild.id, None)
+        return
+
+    if existing_task and not existing_task.done():
+        return
+
+    async def _disconnect_if_empty() -> None:
+        try:
+            await asyncio.sleep(5)
+            vc = guild.voice_client
+            if not vc or not vc.is_connected() or not vc.channel:
+                return
+            if any(not m.bot for m in vc.channel.members):
+                return
+            ch_name = vc.channel.name
+            get_queue(guild.id).clear()
+            current_tracks[guild.id] = None
+            if vc.is_playing() or vc.is_paused():
+                vc.stop()
+            await vc.disconnect()
+            print(f"[VOICE] Left empty channel {ch_name} in {guild.name}")
+        except asyncio.CancelledError:
+            pass
+        finally:
+            idle_disconnect_tasks.pop(guild.id, None)
+
+    idle_disconnect_tasks[guild.id] = asyncio.create_task(_disconnect_if_empty())
 
 
 @bot.event
