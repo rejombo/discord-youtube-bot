@@ -171,8 +171,12 @@ YTDL_OPTIONS: dict = {
     "default_search": "ytsearch",
     "extract_flat": False,
     "socket_timeout": 15,
-    "remote_components": ["ejs:github"],
+    "ignoreconfig": True,
 }
+try:
+    import yt_dlp_ejs  # noqa: F401
+except ImportError:
+    YTDL_OPTIONS["remote_components"] = ["ejs:github"]
 if DENO_PATH:
     YTDL_OPTIONS["js_runtimes"] = {"deno": {"path": DENO_PATH}}
 elif NODE_PATH:
@@ -181,6 +185,7 @@ if COOKIES_PATH:
     YTDL_OPTIONS["cookiefile"] = COOKIES_PATH
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
+_ytdl_proxy_cache: Dict[str, yt_dlp.YoutubeDL] = {}
 
 
 @dataclass
@@ -194,6 +199,7 @@ class Track:
     http_headers: Dict[str, str] = field(default_factory=dict)
     format_info: str = ""
     http_proxy: Optional[str] = None
+    extracted_at: float = field(default_factory=time.monotonic)
 
 
 def format_duration(seconds: Optional[int], is_live: bool = False) -> str:
@@ -242,15 +248,20 @@ def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[
 
     for clients in client_fallbacks:
         try:
-            opts = dict(YTDL_OPTIONS)
-            if proxy_url:
-                opts["proxy"] = proxy_url
             if clients is None and not proxy_url:
                 info = ytdl.extract_info(query, download=False)
+            elif clients is None and proxy_url:
+                if proxy_url not in _ytdl_proxy_cache:
+                    opts = dict(YTDL_OPTIONS)
+                    opts["proxy"] = proxy_url
+                    _ytdl_proxy_cache[proxy_url] = yt_dlp.YoutubeDL(opts)
+                info = _ytdl_proxy_cache[proxy_url].extract_info(query, download=False)
             else:
-                if clients is not None:
-                    opts.pop("cookiefile", None)
-                    opts["extractor_args"] = {"youtube": {"player_client": clients}}
+                opts = dict(YTDL_OPTIONS)
+                if proxy_url:
+                    opts["proxy"] = proxy_url
+                opts.pop("cookiefile", None)
+                opts["extractor_args"] = {"youtube": {"player_client": clients}}
                 info = yt_dlp.YoutubeDL(opts).extract_info(query, download=False)
             if info:
                 return info, None
@@ -368,21 +379,23 @@ async def play_next(ctx: commands.Context) -> None:
 
     track = queue.popleft()
 
-    try:
-        # Обновляем прямую ссылку перед стартом, чтобы не протухла за время ожидания в очереди
-        fresh = await extract_track(track.webpage_url)
-        track.stream_url = fresh.stream_url
-        track.title = fresh.title
-        track.duration = fresh.duration
-        track.is_live = fresh.is_live
-        track.http_headers = fresh.http_headers
-        track.format_info = fresh.format_info
-        track.http_proxy = fresh.http_proxy
-    except Exception as exc:
-        print(f"[Extract error] {exc}", file=sys.stderr)
-        await ctx.send(f"Не удалось воспроизвести **{track.title}**: `{exc}`")
-        await play_next(ctx)
-        return
+    if not track.stream_url or (time.monotonic() - track.extracted_at > 3600 * 3):
+        try:
+            # Обновляем прямую ссылку только если она могла протухнуть (>3 часов в очереди)
+            fresh = await extract_track(track.webpage_url)
+            track.stream_url = fresh.stream_url
+            track.title = fresh.title
+            track.duration = fresh.duration
+            track.is_live = fresh.is_live
+            track.http_headers = fresh.http_headers
+            track.format_info = fresh.format_info
+            track.http_proxy = fresh.http_proxy
+            track.extracted_at = fresh.extracted_at
+        except Exception as exc:
+            print(f"[Extract error] {exc}", file=sys.stderr)
+            await ctx.send(f"Не удалось воспроизвести **{track.title}**: `{exc}`")
+            await play_next(ctx)
+            return
 
     current_tracks[guild_id] = track
 
@@ -529,24 +542,33 @@ async def play(ctx: commands.Context, *, query: str = "") -> None:
     user_channel = ctx.author.voice.channel
     voice_client = ctx.voice_client
 
-    try:
-        if voice_client is None:
+    async def _ensure_voice():
+        vc = voice_client
+        if vc is None:
             print(f"[VOICE] Connecting to {user_channel.name}...")
-            voice_client = await user_channel.connect(timeout=20.0)
+            vc = await user_channel.connect(timeout=20.0)
             print("[VOICE] Connected!")
-        elif voice_client.channel != user_channel:
+        elif vc.channel != user_channel:
             print(f"[VOICE] Moving to {user_channel.name}...")
-            await voice_client.move_to(user_channel)
+            await vc.move_to(user_channel)
             print("[VOICE] Moved!")
-    except Exception as exc:
-        print(f"[VOICE error] {type(exc).__name__}: {exc}", file=sys.stderr)
-        await ctx.send(f"Не удалось подключиться к голосовому каналу: `{exc}`")
-        return
+        return vc
 
     async with ctx.typing():
+        print(f"[YTDLP] Extracting: {query.strip()}")
+        voice_task = asyncio.create_task(_ensure_voice())
+        extract_task = asyncio.create_task(extract_track(query.strip()))
+
         try:
-            print(f"[YTDLP] Extracting: {query.strip()}")
-            track = await extract_track(query.strip())
+            voice_client = await voice_task
+        except Exception as exc:
+            extract_task.cancel()
+            print(f"[VOICE error] {type(exc).__name__}: {exc}", file=sys.stderr)
+            await ctx.send(f"Не удалось подключиться к голосовому каналу: `{exc}`")
+            return
+
+        try:
+            track = await extract_task
             track.requester = ctx.author.display_name
             print(f"[YTDLP] Extracted: {track.title}")
         except Exception as exc:
