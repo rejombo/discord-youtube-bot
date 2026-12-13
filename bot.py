@@ -166,6 +166,7 @@ def _extract_sync(query: str) -> Track:
                 info = ytdl.extract_info(query, download=False)
             else:
                 opts = dict(YTDL_OPTIONS)
+                opts.pop("cookiefile", None)
                 opts["extractor_args"] = {"youtube": {"player_client": clients}}
                 info = yt_dlp.YoutubeDL(opts).extract_info(query, download=False)
             if info:
