@@ -94,8 +94,11 @@ def resolve_cookies_path() -> Optional[str]:
 
 COOKIES_PATH = resolve_cookies_path()
 
-WARP_BIN = shutil.which("warp-plus") or (
-    "/usr/local/bin/warp-plus" if os.path.exists("/usr/local/bin/warp-plus") else None
+WGCF_BIN = shutil.which("wgcf") or (
+    "/usr/local/bin/wgcf" if os.path.exists("/usr/local/bin/wgcf") else None
+)
+WIREPROXY_BIN = shutil.which("wireproxy") or (
+    "/usr/local/bin/wireproxy" if os.path.exists("/usr/local/bin/wireproxy") else None
 )
 WARP_SOCKS_PORT = 8086
 WARP_HTTP_PORT = 8087
@@ -105,7 +108,6 @@ ENABLE_WARP = (
     or bool(os.getenv("PORT", "").strip())
 )
 _warp_proc: Optional[subprocess.Popen] = None
-_warp_psiphon_active = False
 
 
 def is_warp_ready(timeout: float = 0.3) -> bool:
@@ -116,33 +118,38 @@ def is_warp_ready(timeout: float = 0.3) -> bool:
         return False
 
 
-def start_warp_process(psiphon_country: Optional[str] = None) -> None:
-    global _warp_proc, _warp_psiphon_active
-    if not WARP_BIN:
+def start_warp_process() -> None:
+    global _warp_proc
+    if not (WGCF_BIN and WIREPROXY_BIN):
         return
     if _warp_proc is not None and _warp_proc.poll() is None:
-        _warp_proc.terminate()
+        return
+
+    wg_dir = "/tmp/wgcf"
+    os.makedirs(wg_dir, exist_ok=True)
+    conf_path = os.path.join(wg_dir, "wireproxy.conf")
+
+    if not os.path.exists(conf_path):
         try:
-            _warp_proc.wait(timeout=5)
-        except Exception:
-            _warp_proc.kill()
+            if not os.path.exists(os.path.join(wg_dir, "wgcf-account.toml")):
+                print("[WARP] Registering wgcf account...")
+                subprocess.run([WGCF_BIN, "register", "--accept-tos"], cwd=wg_dir, check=True, timeout=20)
+            print("[WARP] Generating wgcf profile...")
+            subprocess.run([WGCF_BIN, "generate"], cwd=wg_dir, check=True, timeout=20)
+            with open(os.path.join(wg_dir, "wgcf-profile.conf"), "r", encoding="utf-8") as f:
+                profile = f.read()
+            with open(conf_path, "w", encoding="utf-8") as f:
+                f.write(
+                    profile
+                    + f"\n[Socks5]\nBindAddress = 127.0.0.1:{WARP_SOCKS_PORT}\n"
+                    + f"\n[http]\nBindAddress = 127.0.0.1:{WARP_HTTP_PORT}\n"
+                )
+        except Exception as exc:
+            print(f"[WARP setup error] {exc}", file=sys.stderr)
+            return
 
-    args = [
-        WARP_BIN,
-        "-4",
-        "-b",
-        f"127.0.0.1:{WARP_SOCKS_PORT}",
-        "--cache-dir",
-        "/tmp/warp-cache",
-    ]
-    if psiphon_country:
-        args.extend(["--cfon", "--country", psiphon_country])
-        _warp_psiphon_active = True
-    else:
-        _warp_psiphon_active = False
-
-    print(f"[WARP] Starting: {' '.join(args)}")
-    _warp_proc = subprocess.Popen(args)
+    print(f"[WARP] Starting wireproxy on 127.0.0.1:{WARP_SOCKS_PORT} (SOCKS5) / :{WARP_HTTP_PORT} (HTTP)")
+    _warp_proc = subprocess.Popen([WIREPROXY_BIN, "-c", conf_path])
 
 
 def wait_for_warp(max_wait: float = 12.0) -> bool:
@@ -152,111 +159,6 @@ def wait_for_warp(max_wait: float = 12.0) -> bool:
             return True
         time.sleep(0.5)
     return is_warp_ready()
-
-
-async def _socks5_connect(socks_host: str, socks_port: int, target_host: str, target_port: int):
-    reader, writer = await asyncio.open_connection(socks_host, socks_port)
-    try:
-        writer.write(b"\x05\x01\x00")
-        await writer.drain()
-        resp = await reader.readexactly(2)
-        if resp != b"\x05\x00":
-            raise ConnectionError(f"SOCKS5 auth failed: {resp!r}")
-
-        host_bytes = target_host.encode("utf-8")
-        req = (
-            b"\x05\x01\x00\x03"
-            + bytes([len(host_bytes)])
-            + host_bytes
-            + target_port.to_bytes(2, "big")
-        )
-        writer.write(req)
-        await writer.drain()
-
-        head = await reader.readexactly(4)
-        if head[1] != 0:
-            raise ConnectionError(f"SOCKS5 connect failed with code {head[1]}")
-        atyp = head[3]
-        if atyp == 1:
-            await reader.readexactly(6)
-        elif atyp == 3:
-            ln = (await reader.readexactly(1))[0]
-            await reader.readexactly(ln + 2)
-        elif atyp == 4:
-            await reader.readexactly(18)
-        return reader, writer
-    except Exception:
-        writer.close()
-        raise
-
-
-async def _handle_http_proxy(
-    client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
-) -> None:
-    remote_writer = None
-    try:
-        raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10)
-        first_line = raw_head.split(b"\r\n", 1)[0].decode("latin1")
-        parts = first_line.split()
-        if len(parts) < 2 or parts[0].upper() != "CONNECT":
-            client_writer.write(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
-            await client_writer.drain()
-            return
-        target = parts[1]
-        if ":" in target:
-            host, port_s = target.rsplit(":", 1)
-            port = int(port_s)
-        else:
-            host, port = target, 443
-
-        remote_reader, remote_writer = await asyncio.wait_for(
-            _socks5_connect("127.0.0.1", WARP_SOCKS_PORT, host, port),
-            timeout=15,
-        )
-        client_writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        await client_writer.drain()
-
-        async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
-            try:
-                while True:
-                    data = await src.read(65536)
-                    if not data:
-                        break
-                    dst.write(data)
-                    await dst.drain()
-            except Exception:
-                pass
-            finally:
-                try:
-                    dst.close()
-                except Exception:
-                    pass
-
-        await asyncio.gather(
-            pipe(client_reader, remote_writer),
-            pipe(remote_reader, client_writer),
-        )
-    except Exception:
-        pass
-    finally:
-        try:
-            client_writer.close()
-        except Exception:
-            pass
-        if remote_writer is not None:
-            try:
-                remote_writer.close()
-            except Exception:
-                pass
-
-
-async def start_http_to_socks_proxy() -> None:
-    try:
-        server = await asyncio.start_server(_handle_http_proxy, "127.0.0.1", WARP_HTTP_PORT)
-        asyncio.create_task(server.serve_forever())
-        print(f"[WARP] HTTP->SOCKS5 bridge listening on 127.0.0.1:{WARP_HTTP_PORT}")
-    except Exception as exc:
-        print(f"[WARP bridge error] {exc}", file=sys.stderr)
 
 YTDL_OPTIONS: dict = {
     "format": "bestaudio/best",
@@ -361,25 +263,14 @@ def _extract_sync(query: str) -> Track:
     if YTDLP_PROXY:
         info, last_err = _extract_with_proxy(query, YTDLP_PROXY)
         used_proxy = YTDLP_PROXY
-    elif ENABLE_WARP and WARP_BIN:
+    elif ENABLE_WARP and WGCF_BIN and WIREPROXY_BIN:
         if not is_warp_ready():
             wait_for_warp(10.0)
-        if not is_warp_ready() and not _warp_psiphon_active:
-            print("[WARP] Plain WARP not ready, switching to Psiphon mode (--cfon --country DE)...", file=sys.stderr)
-            start_warp_process(psiphon_country="DE")
-            wait_for_warp(15.0)
         if is_warp_ready():
             warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
             info, last_err = _extract_with_proxy(query, warp_socks)
             if info:
                 used_proxy = warp_socks
-            elif not _warp_psiphon_active:
-                print("[WARP] Switching to Psiphon mode (--cfon --country DE)...", file=sys.stderr)
-                start_warp_process(psiphon_country="DE")
-                if wait_for_warp(15.0):
-                    info, last_err = _extract_with_proxy(query, warp_socks)
-                    if info:
-                        used_proxy = warp_socks
         if not info:
             info, last_err = _extract_with_proxy(query, None)
     else:
@@ -726,9 +617,8 @@ async def main() -> None:
 
     await start_health_server_if_needed()
 
-    if ENABLE_WARP and WARP_BIN and not YTDLP_PROXY:
-        await start_http_to_socks_proxy()
-        start_warp_process()
+    if ENABLE_WARP and WGCF_BIN and WIREPROXY_BIN and not YTDLP_PROXY:
+        asyncio.get_running_loop().run_in_executor(None, start_warp_process)
 
     delay = 60
     while True:
