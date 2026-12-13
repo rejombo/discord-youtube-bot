@@ -70,7 +70,26 @@ NODE_PATH = shutil.which("node") or (
     else None
 )
 
-COOKIES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
+def resolve_cookies_path() -> Optional[str]:
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt"),
+        "/etc/secrets/cookies.txt",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            # Копируем во временный файл, если исходник в read-only (например /etc/secrets на Render)
+            if path.startswith("/etc/secrets/"):
+                tmp_path = "/tmp/yt_cookies.txt"
+                try:
+                    shutil.copyfile(path, tmp_path)
+                    return tmp_path
+                except Exception:
+                    pass
+            return path
+    return None
+
+
+COOKIES_PATH = resolve_cookies_path()
 
 YTDL_OPTIONS: dict = {
     "format": "bestaudio/best",
@@ -85,7 +104,7 @@ YTDL_OPTIONS: dict = {
 }
 if NODE_PATH:
     YTDL_OPTIONS["js_runtimes"] = {"node": {"path": NODE_PATH}}
-if os.path.isfile(COOKIES_PATH):
+if COOKIES_PATH:
     YTDL_OPTIONS["cookiefile"] = COOKIES_PATH
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
@@ -318,6 +337,7 @@ async def on_ready() -> None:
     print(f"Бот запущен как {bot.user} (ID: {bot.user.id})")
     print(f"FFmpeg: {find_ffmpeg_executable()}")
     print(f"Node.js runtime: {NODE_PATH or 'не найден'}")
+    print(f"Cookies: {COOKIES_PATH or 'не используются'}")
     for guild in bot.guilds:
         try:
             if guild.me and guild.me.nick != "YouTube Bot":
