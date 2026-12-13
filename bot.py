@@ -67,6 +67,9 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 
+DENO_PATH = shutil.which("deno") or (
+    "/usr/local/bin/deno" if os.path.exists("/usr/local/bin/deno") else None
+)
 NODE_PATH = shutil.which("node") or (
     r"C:\Program Files\nodejs\node.exe"
     if os.name == "nt" and os.path.exists(r"C:\Program Files\nodejs\node.exe")
@@ -170,7 +173,9 @@ YTDL_OPTIONS: dict = {
     "socket_timeout": 15,
     "remote_components": ["ejs:github"],
 }
-if NODE_PATH:
+if DENO_PATH:
+    YTDL_OPTIONS["js_runtimes"] = {"deno": {"path": DENO_PATH}}
+elif NODE_PATH:
     YTDL_OPTIONS["js_runtimes"] = {"node": {"path": NODE_PATH}}
 if COOKIES_PATH:
     YTDL_OPTIONS["cookiefile"] = COOKIES_PATH
@@ -445,7 +450,7 @@ async def start_health_server_if_needed() -> None:
 async def on_ready() -> None:
     print(f"Бот запущен как {bot.user} (ID: {bot.user.id})")
     print(f"FFmpeg: {find_ffmpeg_executable()}")
-    print(f"Node.js runtime: {NODE_PATH or 'не найден'}")
+    print(f"JS runtime: {DENO_PATH or NODE_PATH or 'не найден'}")
     print(f"Cookies: {COOKIES_PATH or 'не используются'}")
     for guild in bot.guilds:
         try:

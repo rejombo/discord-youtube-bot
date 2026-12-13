@@ -1,6 +1,6 @@
 discord.py[voice]
 PyNaCl
-yt-dlp>=2026.12.12
+yt-dlp[default]>=2026.12.12
 python-dotenv
 aiohttp
 PySocks
