@@ -238,12 +238,39 @@ def build_ffmpeg_options(
     }
 
 
+def _is_permanent_video_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    permanent_markers = (
+        "video unavailable",
+        "private video",
+        "this video has been removed",
+        "blocked due to the claimed content",
+        "copyright",
+        "members-only content",
+        "join this channel to get access",
+        "this live event will begin in",
+        "premieres in",
+    )
+    return any(marker in msg for marker in permanent_markers)
+
+
+def _pick_better_error(prev_err: Optional[Exception], new_err: Exception) -> Exception:
+    if prev_err is None:
+        return new_err
+    new_msg = str(new_err).lower()
+    prev_msg = str(prev_err).lower()
+    generic_markers = ("failed to extract any player response", "unable to extract")
+    if any(m in new_msg for m in generic_markers) and not any(m in prev_msg for m in generic_markers):
+        return prev_err
+    return new_err
+
+
 def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[dict], Optional[Exception]]:
     last_err: Optional[Exception] = None
     client_fallbacks = [
         None,
+        ["android_vr"],
         ["tv_simply", "mweb", "web"],
-        ["ios", "android_vr", "web"],
     ]
 
     for clients in client_fallbacks:
@@ -266,8 +293,10 @@ def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[
             if info:
                 return info, None
         except Exception as exc:
-            last_err = exc
+            last_err = _pick_better_error(last_err, exc)
             print(f"[YTDLP proxy={proxy_url or 'direct'} fallback {clients}] failed: {exc}", file=sys.stderr)
+            if _is_permanent_video_error(exc):
+                break
     return None, last_err
 
 
@@ -281,14 +310,19 @@ def _extract_sync(query: str) -> Track:
         used_proxy = YTDLP_PROXY
     elif ENABLE_WARP and WGCF_BIN and WIREPROXY_BIN:
         if not is_warp_ready():
+            start_warp_process()
             wait_for_warp(10.0)
         if is_warp_ready():
             warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
             info, last_err = _extract_with_proxy(query, warp_socks)
             if info:
                 used_proxy = warp_socks
-        if not info:
-            info, last_err = _extract_with_proxy(query, None)
+        if not info and not (last_err and _is_permanent_video_error(last_err)):
+            direct_info, direct_err = _extract_with_proxy(query, None)
+            if direct_info:
+                info = direct_info
+            elif direct_err:
+                last_err = _pick_better_error(last_err, direct_err)
     else:
         info, last_err = _extract_with_proxy(query, None)
 
