@@ -333,18 +333,36 @@ def _fetch_youtube_oembed_title(video_id: str) -> Optional[str]:
 
 def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[dict], Optional[Exception]]:
     last_err: Optional[Exception] = None
-    # android_vr идёт первым: не требует cookies/JS challenge и обычно отвечает за ~1.1-1.5с
+    # android_vr идёт первым: не требует cookies/JS challenge и отвечает за ~1.1-1.5с
     client_fallbacks: Tuple[Optional[Tuple[str, ...]], ...] = (
         ("android_vr",),
         None,
         ("tv_simply", "mweb", "web"),
     )
 
+    # Для текстового поиска сначала делаем быстрый flat-поиск, чтобы получить ID видео без лишней загрузки JS
+    target_query = query
+    is_url = query.startswith(("http://", "https://"))
+    if not is_url and not query.startswith(("ytsearch", "scsearch")):
+        try:
+            flat_ydl = _get_ytdl_instance(proxy_url, ("android_vr",), flat=True)
+            s_info = flat_ydl.extract_info(f"ytsearch1:{query}", download=False)
+            entries = [e for e in (s_info or {}).get("entries") or [] if e]
+            if entries:
+                vid = entries[0].get("id") or ""
+                cand_url = entries[0].get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
+                if cand_url:
+                    target_query = cand_url
+        except Exception as exc:
+            print(f"[Fast search skipped proxy={proxy_url or 'direct'}] {exc}", file=sys.stderr)
+
     for clients in client_fallbacks:
         try:
+            t0 = time.monotonic()
             inst = _get_ytdl_instance(proxy_url, clients, flat=False)
-            info = inst.extract_info(query, download=False)
+            info = inst.extract_info(target_query, download=False)
             if info:
+                print(f"[YTDLP] OK proxy={proxy_url or 'direct'} client={clients} in {time.monotonic() - t0:.2f}s")
                 return info, None
         except Exception as exc:
             last_err = _pick_better_error(last_err, exc)
@@ -352,6 +370,9 @@ def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[
             if _is_permanent_video_error(exc):
                 break
     return None, last_err
+
+
+_preferred_proxy_state: dict = {"set": False, "proxy": None}
 
 
 def _try_fallback_by_title(
@@ -421,27 +442,39 @@ def _extract_sync(query: str) -> Track:
         info, last_err = _extract_with_proxy(query, YTDLP_PROXY)
         used_proxy = YTDLP_PROXY
     elif ENABLE_WARP and WGCF_BIN and WIREPROXY_BIN:
+        warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
         if not is_warp_ready():
             start_warp_process()
-            wait_for_warp(10.0)
+            wait_for_warp(5.0)
+        routes: list[Optional[str]] = []
         if is_warp_ready():
-            warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
-            info, last_err = _extract_with_proxy(query, warp_socks)
+            if _preferred_proxy_state["set"] and _preferred_proxy_state["proxy"] is None:
+                routes = [None, warp_socks]
+            else:
+                routes = [warp_socks, None]
+        else:
+            routes = [None]
+
+        for route in routes:
+            info, last_err_try = _extract_with_proxy(query, route)
             if info:
-                used_proxy = warp_socks
-        if not info and not (last_err and _is_permanent_video_error(last_err)):
-            direct_info, direct_err = _extract_with_proxy(query, None)
-            if direct_info:
-                info = direct_info
-            elif direct_err:
-                last_err = _pick_better_error(last_err, direct_err)
+                used_proxy = route
+                _preferred_proxy_state["set"] = True
+                _preferred_proxy_state["proxy"] = route
+                break
+            if last_err_try:
+                last_err = _pick_better_error(last_err, last_err_try)
+            if last_err_try and _is_permanent_video_error(last_err_try):
+                used_proxy = route
+                break
     else:
         info, last_err = _extract_with_proxy(query, None)
 
     if not info:
         yt_id = _extract_youtube_id(query)
         if yt_id:
-            alt_info, alt_note = _try_fallback_by_title(yt_id, used_proxy or None)
+            fallback_proxy = used_proxy or (_preferred_proxy_state["proxy"] if _preferred_proxy_state["set"] else None)
+            alt_info, alt_note = _try_fallback_by_title(yt_id, fallback_proxy)
             if alt_info:
                 info = alt_info
                 fallback_note = alt_note
