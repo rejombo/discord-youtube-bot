@@ -176,7 +176,10 @@ YTDL_OPTIONS: dict = {
     "no_warnings": True,
     "default_search": "ytsearch",
     "extract_flat": False,
-    "socket_timeout": 8,
+    "socket_timeout": 6,
+    "retries": 1,
+    "extractor_retries": 1,
+    "fragment_retries": 1,
     "ignoreconfig": True,
     "source_address": None,
 }
@@ -445,7 +448,7 @@ def _extract_sync(query: str) -> Track:
         warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
         if not is_warp_ready():
             start_warp_process()
-            wait_for_warp(5.0)
+            wait_for_warp(2.0)
         routes: list[Optional[str]] = []
         if is_warp_ready():
             if _preferred_proxy_state["set"] and _preferred_proxy_state["proxy"] is None:
@@ -1035,6 +1038,22 @@ def build_queue_embed(guild_id: int) -> discord.Embed:
     return embed
 
 
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError,
+) -> None:
+    print(f"[Slash command error] {interaction.command}: {error}", file=sys.stderr)
+    msg = f"Ошибка команды: `{error}`"
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception as exc:
+        print(f"[Slash error send failed] {exc}", file=sys.stderr)
+
+
 @bot.tree.command(name="play", description="Включить трек или добавить в очередь по ссылке или названию")
 @app_commands.describe(query="Ссылка на YouTube/SoundCloud или название трека")
 async def slash_play(interaction: discord.Interaction, query: str) -> None:
@@ -1069,7 +1088,7 @@ async def slash_play(interaction: discord.Interaction, query: str) -> None:
     extract_task = asyncio.create_task(extract_track(query.strip()))
 
     try:
-        voice_client = await voice_task
+        voice_client = await asyncio.wait_for(voice_task, timeout=20.0)
     except Exception as exc:
         extract_task.cancel()
         print(f"[VOICE error] {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1077,39 +1096,49 @@ async def slash_play(interaction: discord.Interaction, query: str) -> None:
         return
 
     try:
-        track = await extract_task
+        track = await asyncio.wait_for(extract_task, timeout=18.0)
         track.requester = interaction.user.display_name
         print(f"[YTDLP] Extracted: {track.title}")
+    except asyncio.TimeoutError:
+        print(f"[Extract timeout] query={query!r}", file=sys.stderr)
+        await interaction.followup.send(
+            "Таймаут загрузки трека (18 с). YouTube/прокси не ответил — попробуйте ещё раз или отправьте название трека."
+        )
+        return
     except Exception as exc:
         print(f"[Extract error] {exc}", file=sys.stderr)
         await interaction.followup.send(f"Ошибка при загрузке трека: `{exc}`")
         return
 
-    queue = get_queue(guild.id)
-    if voice_client.is_playing() or voice_client.is_paused():
-        queue.append(track)
-        duration_str = format_duration(track.duration, track.is_live)
-        embed = discord.Embed(
-            title="➕ Добавлено в очередь",
-            description=f"**[{track.title}]({track.webpage_url})**",
-            color=0xFF0000,
-        )
-        embed.add_field(name="Позиция", value=f"`#{len(queue)}`", inline=True)
-        embed.add_field(name="Длительность", value=f"`{duration_str}`", inline=True)
-        embed.add_field(name="Запросил", value=track.requester, inline=True)
-        if track.fallback_note:
-            embed.add_field(name="Источник", value=track.fallback_note, inline=False)
-        yt_id = _extract_youtube_id(track.webpage_url)
-        if yt_id:
-            embed.set_thumbnail(url=f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg")
-        await interaction.followup.send(embed=embed)
-        return
+    try:
+        queue = get_queue(guild.id)
+        if voice_client.is_playing() or voice_client.is_paused():
+            queue.append(track)
+            duration_str = format_duration(track.duration, track.is_live)
+            embed = discord.Embed(
+                title="➕ Добавлено в очередь",
+                description=f"**[{track.title}]({track.webpage_url})**",
+                color=0xFF0000,
+            )
+            embed.add_field(name="Позиция", value=f"`#{len(queue)}`", inline=True)
+            embed.add_field(name="Длительность", value=f"`{duration_str}`", inline=True)
+            embed.add_field(name="Запросил", value=track.requester, inline=True)
+            if track.fallback_note:
+                embed.add_field(name="Источник", value=track.fallback_note, inline=False)
+            yt_id = _extract_youtube_id(track.webpage_url)
+            if yt_id:
+                embed.set_thumbnail(url=f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg")
+            await interaction.followup.send(embed=embed)
+            return
 
-    _start_track_playback(guild, voice_client, track)
-    await interaction.followup.send(
-        embed=build_now_playing_embed(track, guild.id),
-        view=PlayerControlView(guild.id),
-    )
+        _start_track_playback(guild, voice_client, track)
+        await interaction.followup.send(
+            embed=build_now_playing_embed(track, guild.id),
+            view=PlayerControlView(guild.id),
+        )
+    except Exception as exc:
+        print(f"[PLAY error] {type(exc).__name__}: {exc}", file=sys.stderr)
+        await interaction.followup.send(f"Не удалось начать воспроизведение: `{exc}`")
 
 
 @bot.tree.command(name="pause", description="Поставить воспроизведение на паузу")
