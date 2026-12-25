@@ -376,47 +376,75 @@ def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[
 
 
 _preferred_proxy_state: dict = {"set": False, "proxy": None}
+_yt_block_state: dict = {"until": 0.0}
+YT_BLOCK_COOLDOWN = 600.0  # 10 минут без повторных зависаний на заблокированном YouTube IP
+
+
+def _is_youtube_block_error(exc: Optional[Exception]) -> bool:
+    if not exc:
+        return False
+    msg = str(exc).lower()
+    markers = (
+        "failed to extract any player response",
+        "no player url available",
+        "sign in to confirm",
+        "bot",
+        "http error 429",
+        "too many requests",
+    )
+    return any(m in msg for m in markers)
+
+
+def _search_soundcloud(title: str) -> tuple[Optional[dict], str]:
+    clean = (title or "").strip()
+    if not clean:
+        return None, ""
+    try:
+        t0 = time.monotonic()
+        sc_ydl = _get_ytdl_instance(None, None, flat=False)
+        sc_info = sc_ydl.extract_info(f"scsearch1:{clean}", download=False)
+        if sc_info and sc_info.get("entries"):
+            print(f"[SoundCloud] OK in {time.monotonic() - t0:.2f}s for {clean!r}")
+            return sc_info, "найдено на SoundCloud"
+    except Exception as exc:
+        print(f"[Fallback scsearch error] {exc}", file=sys.stderr)
+    return None, ""
 
 
 def _try_fallback_by_title(
     failed_video_id: str,
     proxy_url: Optional[str],
+    skip_youtube: bool = False,
 ) -> tuple[Optional[dict], str]:
     title = _fetch_youtube_oembed_title(failed_video_id)
     if not title:
         return None, ""
     print(f"[Fallback] Video {failed_video_id} failed; searching alternatives for: {title}")
 
-    # 1) Ищем перезалив на YouTube через flat-поиск (быстро)
-    try:
-        flat_ydl = _get_ytdl_instance(proxy_url, ("android_vr",), flat=True)
-        search_info = flat_ydl.extract_info(f"ytsearch4:{title}", download=False)
-        for entry in (search_info or {}).get("entries") or []:
-            if not entry:
-                continue
-            cand_id = entry.get("id") or ""
-            if cand_id and cand_id == failed_video_id:
-                continue
-            cand_url = entry.get("url") or (f"https://www.youtube.com/watch?v={cand_id}" if cand_id else "")
-            if not cand_url:
-                continue
-            cand_info, _ = _extract_with_proxy(cand_url, proxy_url)
-            if cand_info:
-                return cand_info, "найдена альтернативная загрузка на YouTube"
-    except Exception as exc:
-        print(f"[Fallback ytsearch error] {exc}", file=sys.stderr)
+    if not skip_youtube:
+        # 1) Ищем перезалив на YouTube через flat-поиск (быстро)
+        try:
+            flat_ydl = _get_ytdl_instance(proxy_url, ("android_vr",), flat=True)
+            search_info = flat_ydl.extract_info(f"ytsearch4:{title}", download=False)
+            for entry in (search_info or {}).get("entries") or []:
+                if not entry:
+                    continue
+                cand_id = entry.get("id") or ""
+                if cand_id and cand_id == failed_video_id:
+                    continue
+                cand_url = entry.get("url") or (f"https://www.youtube.com/watch?v={cand_id}" if cand_id else "")
+                if not cand_url:
+                    continue
+                cand_info, cand_err = _extract_with_proxy(cand_url, proxy_url)
+                if cand_info:
+                    return cand_info, "найдена альтернативная загрузка на YouTube"
+                if _is_youtube_block_error(cand_err):
+                    break
+        except Exception as exc:
+            print(f"[Fallback ytsearch error] {exc}", file=sys.stderr)
 
-    # 2) Фолбэк на SoundCloud (не зависит от YouTube блокировок и bot-check)
-    try:
-        sc_query = f"scsearch1:{title}"
-        sc_ydl = _get_ytdl_instance(None, None, flat=False)
-        sc_info = sc_ydl.extract_info(sc_query, download=False)
-        if sc_info and sc_info.get("entries"):
-            return sc_info, "найдено на SoundCloud"
-    except Exception as exc:
-        print(f"[Fallback scsearch error] {exc}", file=sys.stderr)
-
-    return None, ""
+    # 2) Мгновенный фолбэк на SoundCloud (не зависит от YouTube блокировок и bot-check)
+    return _search_soundcloud(title)
 
 
 def _extract_sync(query: str) -> Track:
@@ -441,48 +469,70 @@ def _extract_sync(query: str) -> Track:
     used_proxy: Optional[str] = None
     fallback_note = ""
 
-    if YTDLP_PROXY:
-        info, last_err = _extract_with_proxy(query, YTDLP_PROXY)
-        used_proxy = YTDLP_PROXY
-    elif ENABLE_WARP and WGCF_BIN and WIREPROXY_BIN:
-        warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
-        if not is_warp_ready():
-            start_warp_process()
-            wait_for_warp(2.0)
-        routes: list[Optional[str]] = []
-        if is_warp_ready():
-            if _preferred_proxy_state["set"] and _preferred_proxy_state["proxy"] is None:
-                routes = [None, warp_socks]
-            else:
-                routes = [warp_socks, None]
-        else:
-            routes = [None]
+    yt_in_cooldown = (not YTDLP_PROXY) and (time.monotonic() < _yt_block_state["until"])
+    is_url = query.startswith(("http://", "https://"))
+    yt_id = _extract_youtube_id(query)
 
-        for route in routes:
-            info, last_err_try = _extract_with_proxy(query, route)
-            if info:
-                used_proxy = route
-                _preferred_proxy_state["set"] = True
-                _preferred_proxy_state["proxy"] = route
-                break
-            if last_err_try:
-                last_err = _pick_better_error(last_err, last_err_try)
-            if last_err_try and _is_permanent_video_error(last_err_try):
-                used_proxy = route
-                break
-    else:
-        info, last_err = _extract_with_proxy(query, None)
+    if yt_in_cooldown and (yt_id or not is_url):
+        if yt_id:
+            alt_info, alt_note = _try_fallback_by_title(yt_id, None, skip_youtube=True)
+        else:
+            alt_info, alt_note = _search_soundcloud(query)
+        if alt_info:
+            info = alt_info
+            fallback_note = alt_note
+            used_proxy = None
 
     if not info:
-        yt_id = _extract_youtube_id(query)
+        if YTDLP_PROXY:
+            info, last_err = _extract_with_proxy(query, YTDLP_PROXY)
+            used_proxy = YTDLP_PROXY
+        elif ENABLE_WARP and WGCF_BIN and WIREPROXY_BIN:
+            warp_socks = f"socks5://127.0.0.1:{WARP_SOCKS_PORT}"
+            routes: list[Optional[str]] = []
+            if is_warp_ready():
+                if _preferred_proxy_state["set"] and _preferred_proxy_state["proxy"] is None:
+                    routes = [None, warp_socks]
+                else:
+                    routes = [warp_socks, None]
+            else:
+                routes = [None]
+
+            for route in routes:
+                info, last_err_try = _extract_with_proxy(query, route)
+                if info:
+                    used_proxy = route
+                    _preferred_proxy_state["set"] = True
+                    _preferred_proxy_state["proxy"] = route
+                    break
+                if last_err_try:
+                    last_err = _pick_better_error(last_err, last_err_try)
+                if last_err_try and _is_permanent_video_error(last_err_try):
+                    used_proxy = route
+                    break
+        else:
+            info, last_err = _extract_with_proxy(query, None)
+
+    if not info:
+        yt_blocked = _is_youtube_block_error(last_err)
+        if yt_blocked and not YTDLP_PROXY:
+            _yt_block_state["until"] = time.monotonic() + YT_BLOCK_COOLDOWN
+            print(f"[YouTube IP blocked] Switching to SoundCloud fallback for {int(YT_BLOCK_COOLDOWN)}s", file=sys.stderr)
+
         if yt_id:
             fallback_proxy = used_proxy or (_preferred_proxy_state["proxy"] if _preferred_proxy_state["set"] else None)
-            alt_info, alt_note = _try_fallback_by_title(yt_id, fallback_proxy)
+            alt_info, alt_note = _try_fallback_by_title(yt_id, fallback_proxy, skip_youtube=yt_blocked)
             if alt_info:
                 info = alt_info
                 fallback_note = alt_note
                 if "soundcloud" in alt_note.lower():
                     used_proxy = None
+        elif not is_url and yt_blocked:
+            alt_info, alt_note = _search_soundcloud(query)
+            if alt_info:
+                info = alt_info
+                fallback_note = alt_note
+                used_proxy = None
 
     if not info:
         raise ValueError(last_err or "Не удалось получить информацию по запросу.")
