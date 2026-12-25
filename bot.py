@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import socket
@@ -15,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, Optional, Tuple
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 import yt_dlp
@@ -495,12 +497,145 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 queues: Dict[int, Deque[Track]] = {}
 current_tracks: Dict[int, Optional[Track]] = {}
 idle_disconnect_tasks: Dict[int, asyncio.Task] = {}
+loop_modes: Dict[int, str] = {}  # "off" | "track" | "queue"
+guild_volumes: Dict[int, float] = {}  # 0.0 .. 1.0
+text_channels: Dict[int, discord.abc.Messageable] = {}
 
 
 def get_queue(guild_id: int) -> Deque[Track]:
     if guild_id not in queues:
         queues[guild_id] = deque()
     return queues[guild_id]
+
+
+def get_loop_mode(guild_id: int) -> str:
+    return loop_modes.get(guild_id, "off")
+
+
+def get_volume(guild_id: int) -> float:
+    return guild_volumes.get(guild_id, 1.0)
+
+
+def loop_mode_label(mode: str) -> str:
+    return {"off": "Выкл", "track": "Трек", "queue": "Очередь"}.get(mode, "Выкл")
+
+
+def build_now_playing_embed(track: Track, guild_id: int, paused: bool = False) -> discord.Embed:
+    dur = format_duration(track.duration, track.is_live)
+    embed = discord.Embed(
+        title="⏸ На паузе" if paused else "▶ Сейчас играет",
+        description=f"**[{track.title}]({track.webpage_url})**",
+        color=0xFF0000,
+    )
+    embed.add_field(name="Длительность", value=f"`{dur}`", inline=True)
+    embed.add_field(name="Запросил", value=track.requester or "Неизвестно", inline=True)
+    embed.add_field(name="В очереди", value=f"`{len(get_queue(guild_id))}`", inline=True)
+    if track.fallback_note:
+        embed.add_field(name="Источник", value=track.fallback_note, inline=False)
+    yt_id = _extract_youtube_id(track.webpage_url)
+    if yt_id:
+        embed.set_thumbnail(url=f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg")
+    vol_pct = int(round(get_volume(guild_id) * 100))
+    embed.set_footer(text=f"Повтор: {loop_mode_label(get_loop_mode(guild_id))} • Громкость: {vol_pct}%")
+    return embed
+
+
+class PlayerControlView(discord.ui.View):
+    def __init__(self, guild_id: int, paused: bool = False) -> None:
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self._sync_buttons(paused)
+
+    def _sync_buttons(self, paused: bool = False) -> None:
+        self.pause_resume.label = "Продолжить" if paused else "Пауза"
+        self.pause_resume.emoji = "▶" if paused else "⏸"
+        mode = get_loop_mode(self.guild_id)
+        self.loop_btn.label = f"Повтор: {loop_mode_label(mode)}"
+        self.loop_btn.style = discord.ButtonStyle.danger if mode != "off" else discord.ButtonStyle.secondary
+
+    def _check_voice(self, interaction: discord.Interaction) -> Optional[discord.VoiceClient]:
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if not vc or not vc.is_connected():
+            return None
+        return vc
+
+    @discord.ui.button(label="Пауза", emoji="⏸", style=discord.ButtonStyle.primary, row=0)
+    async def pause_resume(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = self._check_voice(interaction)
+        if not vc:
+            await interaction.response.send_message("Бот не подключён к голосовому каналу.", ephemeral=True)
+            return
+        if vc.is_paused():
+            vc.resume()
+            paused = False
+        elif vc.is_playing():
+            vc.pause()
+            paused = True
+        else:
+            await interaction.response.send_message("Сейчас ничего не воспроизводится.", ephemeral=True)
+            return
+        self._sync_buttons(paused=paused)
+        track = current_tracks.get(self.guild_id)
+        if track:
+            await interaction.response.edit_message(
+                embed=build_now_playing_embed(track, self.guild_id, paused=paused),
+                view=self,
+            )
+        else:
+            await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="Скип", emoji="⏭", style=discord.ButtonStyle.secondary, row=0)
+    async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = self._check_voice(interaction)
+        if not vc or (not vc.is_playing() and not vc.is_paused()):
+            await interaction.response.send_message("Сейчас ничего не воспроизводится.", ephemeral=True)
+            return
+        if get_loop_mode(self.guild_id) == "track":
+            loop_modes[self.guild_id] = "off"
+        vc.stop()
+        await interaction.response.send_message("⏭ Трек пропущен.", ephemeral=True)
+
+    @discord.ui.button(label="Повтор: Выкл", emoji="🔁", style=discord.ButtonStyle.secondary, row=0)
+    async def loop_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        order = ("off", "track", "queue")
+        curr = get_loop_mode(self.guild_id)
+        nxt = order[(order.index(curr) + 1) % len(order)]
+        loop_modes[self.guild_id] = nxt
+        vc = self._check_voice(interaction)
+        paused = bool(vc and vc.is_paused())
+        self._sync_buttons(paused=paused)
+        track = current_tracks.get(self.guild_id)
+        if track:
+            await interaction.response.edit_message(
+                embed=build_now_playing_embed(track, self.guild_id, paused=paused),
+                view=self,
+            )
+        else:
+            await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="Перемешать", emoji="🔀", style=discord.ButtonStyle.secondary, row=0)
+    async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        q = get_queue(self.guild_id)
+        if len(q) < 2:
+            await interaction.response.send_message("В очереди недостаточно треков для перемешивания.", ephemeral=True)
+            return
+        items = list(q)
+        random.shuffle(items)
+        q.clear()
+        q.extend(items)
+        await interaction.response.send_message(f"🔀 Очередь перемешана ({len(q)} трек(ов)).", ephemeral=True)
+
+    @discord.ui.button(label="Стоп", emoji="⏹", style=discord.ButtonStyle.danger, row=0)
+    async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        get_queue(self.guild_id).clear()
+        current_tracks[self.guild_id] = None
+        loop_modes[self.guild_id] = "off"
+        vc = self._check_voice(interaction)
+        if vc:
+            if vc.is_playing() or vc.is_paused():
+                vc.stop()
+            await vc.disconnect()
+        await interaction.response.send_message("⏹ Воспроизведение остановлено, очередь очищена.", ephemeral=True)
 
 
 def find_ffmpeg_executable() -> str:
@@ -510,7 +645,7 @@ def find_ffmpeg_executable() -> str:
     return "ffmpeg"
 
 
-def create_audio_source(track: Track) -> discord.AudioSource:
+def create_audio_source(track: Track, volume: float = 1.0) -> discord.AudioSource:
     ffmpeg_opts = build_ffmpeg_options(track.http_headers, track.http_proxy)
     raw_source = discord.FFmpegPCMAudio(
         track.stream_url,
@@ -518,42 +653,11 @@ def create_audio_source(track: Track) -> discord.AudioSource:
         stderr=sys.stderr,
         **ffmpeg_opts,
     )
-    return discord.PCMVolumeTransformer(raw_source, volume=1.0)
+    return discord.PCMVolumeTransformer(raw_source, volume=volume)
 
 
-async def play_next(ctx: commands.Context) -> None:
-    guild_id = ctx.guild.id
-    voice_client = ctx.voice_client
-
-    if not voice_client or not voice_client.is_connected():
-        current_tracks[guild_id] = None
-        return
-
-    queue = get_queue(guild_id)
-    if not queue:
-        current_tracks[guild_id] = None
-        return
-
-    track = queue.popleft()
-
-    if not track.stream_url or (time.monotonic() - track.extracted_at > 3600 * 3):
-        try:
-            # Обновляем прямую ссылку только если она могла протухнуть (>3 часов в очереди)
-            fresh = await extract_track(track.webpage_url)
-            track.stream_url = fresh.stream_url
-            track.title = fresh.title
-            track.duration = fresh.duration
-            track.is_live = fresh.is_live
-            track.http_headers = fresh.http_headers
-            track.format_info = fresh.format_info
-            track.http_proxy = fresh.http_proxy
-            track.extracted_at = fresh.extracted_at
-        except Exception as exc:
-            print(f"[Extract error] {exc}", file=sys.stderr)
-            await ctx.send(f"Не удалось воспроизвести **{track.title}**: `{exc}`")
-            await play_next(ctx)
-            return
-
+def _start_track_playback(guild: discord.Guild, voice_client: discord.VoiceClient, track: Track) -> None:
+    guild_id = guild.id
     current_tracks[guild_id] = track
 
     def after_playback(error: Optional[Exception]) -> None:
@@ -561,7 +665,7 @@ async def play_next(ctx: commands.Context) -> None:
             print(f"[Player error] {error}", file=sys.stderr)
         else:
             print(f"[Finished] {track.title}")
-        future = asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
+        future = asyncio.run_coroutine_threadsafe(play_next_guild(guild), bot.loop)
         try:
             future.result()
         except Exception as exc:
@@ -577,7 +681,7 @@ async def play_next(ctx: commands.Context) -> None:
         f"dave_status={getattr(dave_sess, 'status', None)} dave_epoch={getattr(dave_sess, 'epoch', None)} "
         f"can_encrypt={can_enc}"
     )
-    source = create_audio_source(track)
+    source = create_audio_source(track, volume=get_volume(guild_id))
     voice_client.play(source, after=after_playback)
 
     async def _log_dave_later():
@@ -594,9 +698,64 @@ async def play_next(ctx: commands.Context) -> None:
 
     asyncio.create_task(_log_dave_later())
 
-    duration_str = format_duration(track.duration, track.is_live)
-    note = f" ({track.fallback_note})" if track.fallback_note else ""
-    await ctx.send(f"Сейчас играет: **{track.title}** `[{duration_str}]`{note}")
+
+async def play_next_guild(guild: discord.Guild) -> None:
+    guild_id = guild.id
+    voice_client = guild.voice_client
+    channel = text_channels.get(guild_id)
+
+    if not voice_client or not voice_client.is_connected():
+        current_tracks[guild_id] = None
+        return
+
+    queue = get_queue(guild_id)
+    prev_track = current_tracks.get(guild_id)
+    mode = get_loop_mode(guild_id)
+
+    track: Optional[Track] = None
+    if mode == "track" and prev_track is not None:
+        track = prev_track
+    elif mode == "queue" and prev_track is not None:
+        queue.append(prev_track)
+        if queue:
+            track = queue.popleft()
+    elif queue:
+        track = queue.popleft()
+
+    if track is None:
+        current_tracks[guild_id] = None
+        return
+
+    if not track.stream_url or (time.monotonic() - track.extracted_at > 3600 * 3):
+        try:
+            fresh = await extract_track(track.webpage_url)
+            track.stream_url = fresh.stream_url
+            track.title = fresh.title
+            track.duration = fresh.duration
+            track.is_live = fresh.is_live
+            track.http_headers = fresh.http_headers
+            track.format_info = fresh.format_info
+            track.http_proxy = fresh.http_proxy
+            track.extracted_at = fresh.extracted_at
+        except Exception as exc:
+            print(f"[Extract error] {exc}", file=sys.stderr)
+            if channel:
+                await channel.send(f"Не удалось воспроизвести **{track.title}**: `{exc}`")
+            current_tracks[guild_id] = None
+            await play_next_guild(guild)
+            return
+
+    _start_track_playback(guild, voice_client, track)
+    if channel:
+        await channel.send(
+            embed=build_now_playing_embed(track, guild_id),
+            view=PlayerControlView(guild_id),
+        )
+
+
+async def play_next(ctx: commands.Context) -> None:
+    text_channels[ctx.guild.id] = ctx.channel
+    await play_next_guild(ctx.guild)
 
 
 async def start_health_server_if_needed() -> None:
@@ -630,7 +789,12 @@ async def on_ready() -> None:
                 await guild.me.edit(nick="YouTube Bot")
         except Exception as exc:
             print(f"[Nick update skipped on {guild.name}] {exc}")
-    print("Готов к работе! Команды: !play, !skip, !stop, !queue")
+    try:
+        synced = await bot.tree.sync()
+        print(f"Slash-команды синхронизированы: {len(synced)}")
+    except Exception as exc:
+        print(f"[Slash sync error] {exc}", file=sys.stderr)
+    print("Готов к работе! Команды: /play, /pause, /resume, /skip, /stop, /queue, /nowplaying, /loop, /shuffle, /volume, /clear, /remove")
 
 
 @bot.event
@@ -746,48 +910,12 @@ async def play(ctx: commands.Context, *, query: str = "") -> None:
         return
 
     current_tracks[ctx.guild.id] = track
-
-    def after_playback(error: Optional[Exception]) -> None:
-        if error:
-            print(f"[Player error] {error}", file=sys.stderr)
-        else:
-            print(f"[Finished] {track.title}")
-        future = asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
-        try:
-            future.result()
-        except Exception as exc:
-            print(f"[Queue callback error] {exc}", file=sys.stderr)
-
-    conn = getattr(voice_client, "_connection", None)
-    dave_ver = getattr(conn, "dave_protocol_version", None)
-    dave_sess = getattr(conn, "dave_session", None)
-    can_enc = getattr(conn, "can_encrypt", None)
-    print(
-        f"[PLAY] {track.title} ({track.format_info}) | "
-        f"dave_ver={dave_ver} dave_ready={getattr(dave_sess, 'ready', None)} "
-        f"dave_status={getattr(dave_sess, 'status', None)} dave_epoch={getattr(dave_sess, 'epoch', None)} "
-        f"can_encrypt={can_enc}"
+    text_channels[ctx.guild.id] = ctx.channel
+    _start_track_playback(ctx.guild, voice_client, track)
+    await ctx.send(
+        embed=build_now_playing_embed(track, ctx.guild.id),
+        view=PlayerControlView(ctx.guild.id),
     )
-    source = create_audio_source(track)
-    voice_client.play(source, after=after_playback)
-
-    async def _log_dave_later():
-        await asyncio.sleep(2.0)
-        if voice_client.is_connected():
-            ds = getattr(conn, "dave_session", None)
-            print(
-                f"[DAVE +2s] dave_ver={getattr(conn, 'dave_protocol_version', None)} "
-                f"dave_ready={getattr(ds, 'ready', None)} "
-                f"dave_status={getattr(ds, 'status', None)} "
-                f"dave_epoch={getattr(ds, 'epoch', None)} "
-                f"can_encrypt={getattr(conn, 'can_encrypt', None)}"
-            )
-
-    asyncio.create_task(_log_dave_later())
-
-    duration_str = format_duration(track.duration, track.is_live)
-    note = f" ({track.fallback_note})" if track.fallback_note else ""
-    await ctx.send(f"Сейчас играет: **{track.title}** `[{duration_str}]`{note}")
 
 
 @bot.command(name="skip", aliases=["s"])
@@ -841,6 +969,271 @@ async def queue_cmd(ctx: commands.Context) -> None:
             lines.append(f"...и ещё {len(queue) - 15} трек(ов).")
 
     await ctx.send("\n".join(lines))
+
+
+def build_queue_embed(guild_id: int) -> discord.Embed:
+    current = current_tracks.get(guild_id)
+    queue = get_queue(guild_id)
+    embed = discord.Embed(title="🎵 Очередь воспроизведения", color=0xFF0000)
+    if current:
+        dur = format_duration(current.duration, current.is_live)
+        embed.add_field(
+            name="Сейчас играет",
+            value=f"**[{current.title}]({current.webpage_url})** `[{dur}]`",
+            inline=False,
+        )
+    if queue:
+        lines = []
+        total_sec = 0
+        for idx, track in enumerate(list(queue)[:15], start=1):
+            dur = format_duration(track.duration, track.is_live)
+            if track.duration and not track.is_live:
+                total_sec += int(track.duration)
+            lines.append(f"`{idx}.` [{track.title}]({track.webpage_url}) `[{dur}]`")
+        if len(queue) > 15:
+            lines.append(f"...и ещё {len(queue) - 15} трек(ов).")
+        embed.add_field(name="Далее в очереди", value="\n".join(lines), inline=False)
+        embed.set_footer(
+            text=f"Треков в очереди: {len(queue)} • Повтор: {loop_mode_label(get_loop_mode(guild_id))}"
+            + (f" • Общее время: {format_duration(total_sec)}" if total_sec else "")
+        )
+    elif not current:
+        embed.description = "Очередь пуста. Используйте `/play` чтобы добавить трек!"
+    return embed
+
+
+@bot.tree.command(name="play", description="Включить трек или добавить в очередь по ссылке или названию")
+@app_commands.describe(query="Ссылка на YouTube/SoundCloud или название трека")
+async def slash_play(interaction: discord.Interaction, query: str) -> None:
+    print(f"[CMD /play] user={interaction.user} query={query!r}")
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    member = interaction.user if isinstance(interaction.user, discord.Member) else None
+    if not member or not member.voice or not member.voice.channel:
+        await interaction.response.send_message("Сначала зайдите в голосовой канал!", ephemeral=True)
+        return
+
+    await interaction.response.defer(thinking=True)
+    user_channel = member.voice.channel
+    guild = interaction.guild
+    voice_client = guild.voice_client
+    text_channels[guild.id] = interaction.channel
+
+    async def _ensure_voice():
+        vc = voice_client
+        if vc is None:
+            print(f"[VOICE] Connecting to {user_channel.name}...")
+            vc = await user_channel.connect(timeout=20.0)
+            print("[VOICE] Connected!")
+        elif vc.channel != user_channel:
+            print(f"[VOICE] Moving to {user_channel.name}...")
+            await vc.move_to(user_channel)
+            print("[VOICE] Moved!")
+        return vc
+
+    voice_task = asyncio.create_task(_ensure_voice())
+    extract_task = asyncio.create_task(extract_track(query.strip()))
+
+    try:
+        voice_client = await voice_task
+    except Exception as exc:
+        extract_task.cancel()
+        print(f"[VOICE error] {type(exc).__name__}: {exc}", file=sys.stderr)
+        await interaction.followup.send(f"Не удалось подключиться к голосовому каналу: `{exc}`")
+        return
+
+    try:
+        track = await extract_task
+        track.requester = interaction.user.display_name
+        print(f"[YTDLP] Extracted: {track.title}")
+    except Exception as exc:
+        print(f"[Extract error] {exc}", file=sys.stderr)
+        await interaction.followup.send(f"Ошибка при загрузке трека: `{exc}`")
+        return
+
+    queue = get_queue(guild.id)
+    if voice_client.is_playing() or voice_client.is_paused():
+        queue.append(track)
+        duration_str = format_duration(track.duration, track.is_live)
+        embed = discord.Embed(
+            title="➕ Добавлено в очередь",
+            description=f"**[{track.title}]({track.webpage_url})**",
+            color=0xFF0000,
+        )
+        embed.add_field(name="Позиция", value=f"`#{len(queue)}`", inline=True)
+        embed.add_field(name="Длительность", value=f"`{duration_str}`", inline=True)
+        embed.add_field(name="Запросил", value=track.requester, inline=True)
+        if track.fallback_note:
+            embed.add_field(name="Источник", value=track.fallback_note, inline=False)
+        yt_id = _extract_youtube_id(track.webpage_url)
+        if yt_id:
+            embed.set_thumbnail(url=f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg")
+        await interaction.followup.send(embed=embed)
+        return
+
+    _start_track_playback(guild, voice_client, track)
+    await interaction.followup.send(
+        embed=build_now_playing_embed(track, guild.id),
+        view=PlayerControlView(guild.id),
+    )
+
+
+@bot.tree.command(name="pause", description="Поставить воспроизведение на паузу")
+async def slash_pause(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client if interaction.guild else None
+    if not vc or not vc.is_playing():
+        await interaction.response.send_message("Сейчас ничего не воспроизводится.", ephemeral=True)
+        return
+    vc.pause()
+    await interaction.response.send_message("⏸ Воспроизведение поставлено на паузу.")
+
+
+@bot.tree.command(name="resume", description="Продолжить воспроизведение")
+async def slash_resume(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client if interaction.guild else None
+    if not vc or not vc.is_paused():
+        await interaction.response.send_message("Воспроизведение не на паузе.", ephemeral=True)
+        return
+    vc.resume()
+    await interaction.response.send_message("▶ Воспроизведение продолжено.")
+
+
+@bot.tree.command(name="skip", description="Пропустить текущий трек")
+async def slash_skip(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client if interaction.guild else None
+    if not vc or (not vc.is_playing() and not vc.is_paused()):
+        await interaction.response.send_message("Сейчас ничего не воспроизводится.", ephemeral=True)
+        return
+    if interaction.guild and get_loop_mode(interaction.guild.id) == "track":
+        loop_modes[interaction.guild.id] = "off"
+    vc.stop()
+    await interaction.response.send_message("⏭ Трек пропущен.")
+
+
+@bot.tree.command(name="stop", description="Остановить музыку, очистить очередь и выйти из канала")
+async def slash_stop(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    guild_id = interaction.guild.id
+    get_queue(guild_id).clear()
+    current_tracks[guild_id] = None
+    loop_modes[guild_id] = "off"
+    vc = interaction.guild.voice_client
+    if vc and vc.is_connected():
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+        await vc.disconnect()
+        await interaction.response.send_message("⏹ Воспроизведение остановлено, очередь очищена, бот вышел из канала.")
+    else:
+        await interaction.response.send_message("Очередь очищена.")
+
+
+@bot.tree.command(name="queue", description="Показать текущую очередь треков")
+async def slash_queue(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    await interaction.response.send_message(embed=build_queue_embed(interaction.guild.id))
+
+
+@bot.tree.command(name="nowplaying", description="Показать текущий трек и панель управления")
+async def slash_nowplaying(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    track = current_tracks.get(interaction.guild.id)
+    if not track:
+        await interaction.response.send_message("Сейчас ничего не воспроизводится.", ephemeral=True)
+        return
+    vc = interaction.guild.voice_client
+    paused = bool(vc and vc.is_paused())
+    await interaction.response.send_message(
+        embed=build_now_playing_embed(track, interaction.guild.id, paused=paused),
+        view=PlayerControlView(interaction.guild.id, paused=paused),
+    )
+
+
+@bot.tree.command(name="shuffle", description="Перемешать очередь треков")
+async def slash_shuffle(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    q = get_queue(interaction.guild.id)
+    if len(q) < 2:
+        await interaction.response.send_message("В очереди недостаточно треков для перемешивания.", ephemeral=True)
+        return
+    items = list(q)
+    random.shuffle(items)
+    q.clear()
+    q.extend(items)
+    await interaction.response.send_message(f"🔀 Очередь перемешана ({len(q)} трек(ов)).")
+
+
+@bot.tree.command(name="loop", description="Установить режим повтора")
+@app_commands.describe(mode="Режим повтора: off, track или queue")
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="Выкл", value="off"),
+        app_commands.Choice(name="Текущий трек", value="track"),
+        app_commands.Choice(name="Вся очередь", value="queue"),
+    ]
+)
+async def slash_loop(interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    loop_modes[interaction.guild.id] = mode.value
+    await interaction.response.send_message(f"🔁 Режим повтора: **{loop_mode_label(mode.value)}**")
+
+
+@bot.tree.command(name="volume", description="Изменить громкость бота (0–100%)")
+@app_commands.describe(level="Громкость от 0 до 100")
+async def slash_volume(
+    interaction: discord.Interaction,
+    level: app_commands.Range[int, 0, 100],
+) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    vol = level / 100.0
+    guild_volumes[interaction.guild.id] = vol
+    vc = interaction.guild.voice_client
+    if vc and vc.source and isinstance(vc.source, discord.PCMVolumeTransformer):
+        vc.source.volume = vol
+    await interaction.response.send_message(f"🔊 Громкость установлена на **{level}%**")
+
+
+@bot.tree.command(name="clear", description="Очистить очередь (не останавливая текущий трек)")
+async def slash_clear(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    q = get_queue(interaction.guild.id)
+    count = len(q)
+    q.clear()
+    await interaction.response.send_message(f"🗑 Очередь очищена (удалено треков: {count}).")
+
+
+@bot.tree.command(name="remove", description="Удалить трек из очереди по номеру")
+@app_commands.describe(position="Номер трека в очереди (начиная с 1)")
+async def slash_remove(
+    interaction: discord.Interaction,
+    position: app_commands.Range[int, 1, 100],
+) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+    q = get_queue(interaction.guild.id)
+    if position > len(q):
+        await interaction.response.send_message(f"В очереди только {len(q)} трек(ов).", ephemeral=True)
+        return
+    items = list(q)
+    removed = items.pop(position - 1)
+    q.clear()
+    q.extend(items)
+    await interaction.response.send_message(f"🗑 Удалён трек **#{position}**: {removed.title}")
 
 
 async def main() -> None:
