@@ -1,14 +1,18 @@
 import asyncio
+import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, Optional
+from typing import Deque, Dict, Optional, Tuple
 
 import discord
 from discord.ext import commands
@@ -166,13 +170,16 @@ def wait_for_warp(max_wait: float = 12.0) -> bool:
 YTDL_OPTIONS: dict = {
     "format": "bestaudio/best",
     "noplaylist": True,
-    "quiet": False,
-    "no_warnings": False,
+    "quiet": True,
+    "no_warnings": True,
     "default_search": "ytsearch",
     "extract_flat": False,
-    "socket_timeout": 15,
+    "socket_timeout": 8,
     "ignoreconfig": True,
+    "source_address": None,
 }
+if YTDL_OPTIONS.get("source_address") is None:
+    YTDL_OPTIONS.pop("source_address", None)
 try:
     import yt_dlp_ejs  # noqa: F401
 except ImportError:
@@ -185,7 +192,11 @@ if COOKIES_PATH:
     YTDL_OPTIONS["cookiefile"] = COOKIES_PATH
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
-_ytdl_proxy_cache: Dict[str, yt_dlp.YoutubeDL] = {}
+_ytdl_instance_cache: Dict[Tuple[Optional[str], Optional[Tuple[str, ...]], bool], yt_dlp.YoutubeDL] = {}
+TRACK_CACHE_TTL = 900.0
+_YT_ID_RE = re.compile(
+    r"(?:youtube\.com/(?:watch\?.*v=|shorts/|embed/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})"
+)
 
 
 @dataclass
@@ -200,6 +211,10 @@ class Track:
     format_info: str = ""
     http_proxy: Optional[str] = None
     extracted_at: float = field(default_factory=time.monotonic)
+    fallback_note: str = ""
+
+
+_track_cache: Dict[str, Track] = {}
 
 
 def format_duration(seconds: Optional[int], is_live: bool = False) -> str:
@@ -265,31 +280,68 @@ def _pick_better_error(prev_err: Optional[Exception], new_err: Exception) -> Exc
     return new_err
 
 
+def _get_ytdl_instance(
+    proxy_url: Optional[str],
+    clients: Optional[Tuple[str, ...]],
+    flat: bool = False,
+) -> yt_dlp.YoutubeDL:
+    key = (proxy_url, clients, flat)
+    if key in _ytdl_instance_cache:
+        return _ytdl_instance_cache[key]
+
+    if clients is None and not proxy_url and not flat:
+        _ytdl_instance_cache[key] = ytdl
+        return ytdl
+
+    opts = dict(YTDL_OPTIONS)
+    if proxy_url:
+        opts["proxy"] = proxy_url
+    if flat:
+        opts["extract_flat"] = True
+    if clients is not None:
+        # Быстрые cookieless-клиенты (например android_vr) работают без JS challenge (~1.1с)
+        opts.pop("cookiefile", None)
+        opts["extractor_args"] = {"youtube": {"player_client": list(clients)}}
+    inst = yt_dlp.YoutubeDL(opts)
+    _ytdl_instance_cache[key] = inst
+    return inst
+
+
+def _extract_youtube_id(url: str) -> Optional[str]:
+    match = _YT_ID_RE.search(url)
+    return match.group(1) if match else None
+
+
+def _fetch_youtube_oembed_title(video_id: str) -> Optional[str]:
+    oembed_url = (
+        "https://www.youtube.com/oembed?url="
+        + urllib.parse.quote(f"https://www.youtube.com/watch?v={video_id}", safe="")
+        + "&format=json"
+    )
+    req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            title = (data.get("title") or "").strip()
+            return title or None
+    except Exception as exc:
+        print(f"[oEmbed error for {video_id}] {exc}", file=sys.stderr)
+        return None
+
+
 def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[dict], Optional[Exception]]:
     last_err: Optional[Exception] = None
-    client_fallbacks = [
+    # android_vr идёт первым: не требует cookies/JS challenge и обычно отвечает за ~1.1-1.5с
+    client_fallbacks: Tuple[Optional[Tuple[str, ...]], ...] = (
+        ("android_vr",),
         None,
-        ["android_vr"],
-        ["tv_simply", "mweb", "web"],
-    ]
+        ("tv_simply", "mweb", "web"),
+    )
 
     for clients in client_fallbacks:
         try:
-            if clients is None and not proxy_url:
-                info = ytdl.extract_info(query, download=False)
-            elif clients is None and proxy_url:
-                if proxy_url not in _ytdl_proxy_cache:
-                    opts = dict(YTDL_OPTIONS)
-                    opts["proxy"] = proxy_url
-                    _ytdl_proxy_cache[proxy_url] = yt_dlp.YoutubeDL(opts)
-                info = _ytdl_proxy_cache[proxy_url].extract_info(query, download=False)
-            else:
-                opts = dict(YTDL_OPTIONS)
-                if proxy_url:
-                    opts["proxy"] = proxy_url
-                opts.pop("cookiefile", None)
-                opts["extractor_args"] = {"youtube": {"player_client": clients}}
-                info = yt_dlp.YoutubeDL(opts).extract_info(query, download=False)
+            inst = _get_ytdl_instance(proxy_url, clients, flat=False)
+            info = inst.extract_info(query, download=False)
             if info:
                 return info, None
         except Exception as exc:
@@ -300,10 +352,68 @@ def _extract_with_proxy(query: str, proxy_url: Optional[str]) -> tuple[Optional[
     return None, last_err
 
 
+def _try_fallback_by_title(
+    failed_video_id: str,
+    proxy_url: Optional[str],
+) -> tuple[Optional[dict], str]:
+    title = _fetch_youtube_oembed_title(failed_video_id)
+    if not title:
+        return None, ""
+    print(f"[Fallback] Video {failed_video_id} failed; searching alternatives for: {title}")
+
+    # 1) Ищем перезалив на YouTube через flat-поиск (быстро)
+    try:
+        flat_ydl = _get_ytdl_instance(proxy_url, ("android_vr",), flat=True)
+        search_info = flat_ydl.extract_info(f"ytsearch4:{title}", download=False)
+        for entry in (search_info or {}).get("entries") or []:
+            if not entry:
+                continue
+            cand_id = entry.get("id") or ""
+            if cand_id and cand_id == failed_video_id:
+                continue
+            cand_url = entry.get("url") or (f"https://www.youtube.com/watch?v={cand_id}" if cand_id else "")
+            if not cand_url:
+                continue
+            cand_info, _ = _extract_with_proxy(cand_url, proxy_url)
+            if cand_info:
+                return cand_info, "найдена альтернативная загрузка на YouTube"
+    except Exception as exc:
+        print(f"[Fallback ytsearch error] {exc}", file=sys.stderr)
+
+    # 2) Фолбэк на SoundCloud (не зависит от YouTube блокировок и bot-check)
+    try:
+        sc_query = f"scsearch1:{title}"
+        sc_ydl = _get_ytdl_instance(None, None, flat=False)
+        sc_info = sc_ydl.extract_info(sc_query, download=False)
+        if sc_info and sc_info.get("entries"):
+            return sc_info, "найдено на SoundCloud"
+    except Exception as exc:
+        print(f"[Fallback scsearch error] {exc}", file=sys.stderr)
+
+    return None, ""
+
+
 def _extract_sync(query: str) -> Track:
+    cache_key = query.strip()
+    cached = _track_cache.get(cache_key)
+    if cached and (time.monotonic() - cached.extracted_at) < TRACK_CACHE_TTL and cached.stream_url:
+        return Track(
+            title=cached.title,
+            webpage_url=cached.webpage_url,
+            stream_url=cached.stream_url,
+            duration=cached.duration,
+            is_live=cached.is_live,
+            http_headers=dict(cached.http_headers),
+            format_info=cached.format_info,
+            http_proxy=cached.http_proxy,
+            extracted_at=cached.extracted_at,
+            fallback_note=cached.fallback_note,
+        )
+
     info: Optional[dict] = None
     last_err: Optional[Exception] = None
     used_proxy: Optional[str] = None
+    fallback_note = ""
 
     if YTDLP_PROXY:
         info, last_err = _extract_with_proxy(query, YTDLP_PROXY)
@@ -327,12 +437,22 @@ def _extract_sync(query: str) -> Track:
         info, last_err = _extract_with_proxy(query, None)
 
     if not info:
+        yt_id = _extract_youtube_id(query)
+        if yt_id:
+            alt_info, alt_note = _try_fallback_by_title(yt_id, used_proxy or None)
+            if alt_info:
+                info = alt_info
+                fallback_note = alt_note
+                if "soundcloud" in alt_note.lower():
+                    used_proxy = None
+
+    if not info:
         raise ValueError(last_err or "Не удалось получить информацию по запросу.")
 
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
         if not entries:
-            raise ValueError("По вашему запросу ничего не найдено на YouTube.")
+            raise ValueError("По вашему запросу ничего не найдено.")
         info = entries[0]
 
     stream_url = info.get("url")
@@ -347,7 +467,7 @@ def _extract_sync(query: str) -> Track:
         elif used_proxy.startswith(("http://", "https://")):
             ffmpeg_proxy = used_proxy
 
-    return Track(
+    track = Track(
         title=info.get("title") or "Без названия",
         webpage_url=info.get("webpage_url") or query,
         stream_url=stream_url,
@@ -356,7 +476,10 @@ def _extract_sync(query: str) -> Track:
         http_headers=dict(info.get("http_headers") or {}),
         format_info=fmt_info,
         http_proxy=ffmpeg_proxy,
+        fallback_note=fallback_note,
     )
+    _track_cache[cache_key] = track
+    return track
 
 
 async def extract_track(query: str) -> Track:
@@ -472,7 +595,8 @@ async def play_next(ctx: commands.Context) -> None:
     asyncio.create_task(_log_dave_later())
 
     duration_str = format_duration(track.duration, track.is_live)
-    await ctx.send(f"Сейчас играет: **{track.title}** `[{duration_str}]`")
+    note = f" ({track.fallback_note})" if track.fallback_note else ""
+    await ctx.send(f"Сейчас играет: **{track.title}** `[{duration_str}]`{note}")
 
 
 async def start_health_server_if_needed() -> None:
@@ -615,8 +739,9 @@ async def play(ctx: commands.Context, *, query: str = "") -> None:
     if voice_client.is_playing() or voice_client.is_paused():
         queue.append(track)
         duration_str = format_duration(track.duration, track.is_live)
+        note = f" ({track.fallback_note})" if track.fallback_note else ""
         await ctx.send(
-            f"Добавлено в очередь (#{len(queue)}): **{track.title}** `[{duration_str}]`"
+            f"Добавлено в очередь (#{len(queue)}): **{track.title}** `[{duration_str}]`{note}"
         )
         return
 
@@ -661,7 +786,8 @@ async def play(ctx: commands.Context, *, query: str = "") -> None:
     asyncio.create_task(_log_dave_later())
 
     duration_str = format_duration(track.duration, track.is_live)
-    await ctx.send(f"Сейчас играет: **{track.title}** `[{duration_str}]`")
+    note = f" ({track.fallback_note})" if track.fallback_note else ""
+    await ctx.send(f"Сейчас играет: **{track.title}** `[{duration_str}]`{note}")
 
 
 @bot.command(name="skip", aliases=["s"])
